@@ -25,6 +25,10 @@ EXPAND_VER="1.0.95"           # CARGO_EXPAND_VERSION
 VCPKG_COMMIT="9e593bb18ea69cc5095e012465dcd675a822ed0d"
 MIN_MACOS="12.3"
 NEED_GB=35
+# Identidade visual 08 REMOTE (gerada por branding/apply.py). O bundle segue com.carriez.* / RustDesk.app
+# de propósito: o motor usa esses nomes para serviço, LaunchAgents e permissões (TCC).
+ICNS_SHA="ea6728c71bdcaf1081e52f97a1acf0b2294b97b16a5337c03ac731510b89734f"   # flutter/macos/Runner/AppIcon.icns
+MACICON_SHA="3acf0aa70600cb18bd63a4b1a6710e723829e4e8efeb3fb71ff14b522353ac68" # res/mac-icon.png
 
 W="$HOME/08remote-build"; SRC="${MB_SRC:-$W/src}"; FLUTTER_DIR="$W/flutter"; VCPKG_DIR="$W/vcpkg"
 OUT="${MB_OUT:-$W/out}"; LOG="$W/build.log"; ARCHIVES="$HOME/.cache/vcpkg/archives"
@@ -95,13 +99,26 @@ prepare_src(){
   else git clone -b "$BRANCH" --recurse-submodules "$REPO" "$SRC"; fi
   git -C "$SRC" submodule update --init --recursive -q; cd "$SRC"; echo "commit: $(git log -1 --format='%h %s')"
 }
+# Validação da personalização ANTES da compilação pesada (falha em segundos, não em 1 h).
+# Obs.: "08Remote" tem 8 bytes; no binário ARM64 o LLVM grava essa constante como imediato nas
+# instruções, então ela não aparece no .dylib. Por isso a marca é conferida no código-fonte aqui
+# e, depois do build, pelo ícone (copiado byte a byte para Contents/Resources).
+verify_source(){
+  local f=0; cd "$SRC"; echo "== validação da personalização (fonte) =="
+  grep -q 'APP_NAME: RwLock<String> = RwLock::new("08Remote"' libs/hbb_common/src/config.rs && echo "  APP_NAME=08Remote: ok" || { echo "  ERRO: APP_NAME não é 08Remote"; f=1; }
+  grep -q 'Color(0xFFC9A227)' flutter/lib/common.dart && echo "  cores 08 REMOTE (Dart): ok" || { echo "  ERRO: cores 08 REMOTE ausentes"; f=1; }
+  [ "$(shasum -a 256 flutter/macos/Runner/AppIcon.icns | cut -c1-64)" = "$ICNS_SHA" ] && echo "  AppIcon.icns 08 REMOTE: ok" || { echo "  ERRO: AppIcon.icns não é o da marca"; f=1; }
+  [ "$(shasum -a 256 res/mac-icon.png | cut -c1-64)" = "$MACICON_SHA" ] && echo "  mac-icon.png 08 REMOTE: ok" || { echo "  ERRO: mac-icon.png não é o da marca"; f=1; }
+  grep -q '<string>AppIcon.icns</string>' flutter/macos/Runner/Info.plist && echo "  Info.plist usa AppIcon.icns: ok" || { echo "  ERRO: CFBundleIconFile mudou"; f=1; }
+  [ $f -eq 0 ] || { echo "Personalização ausente: build abortado antes da compilação."; exit 1; }
+}
 vcpkg_deps(){ export VCPKG_ROOT="$VCPKG_DIR"; "$VCPKG_ROOT/vcpkg" install --x-install-root="$VCPKG_ROOT/installed"; }
 
 build(){
   diagnose | tail -1 | grep -q PRONTO || { diagnose; echo "Resolva os itens acima antes do build."; exit 1; }
   paths; mkdir -p "$OUT" "$W"; exec > >(tee "$LOG") 2>&1; set -e
   echo "== build 08 REMOTE macOS ARM64 — log em $LOG =="
-  prepare_src
+  prepare_src; verify_source
   # Flutter (cópia privada): mesmos ajustes do CI
   flutter config --no-analytics >/dev/null; flutter config --no-enable-swift-package-manager
   sed -i -e 's/^\(\s*\)_setFramesEnabledState(false);/\1\/\/_setFramesEnabledState(false);/' "$FLUTTER_DIR/packages/flutter/lib/src/scheduler/binding.dart"
@@ -124,37 +141,53 @@ build(){
   package_app
 }
 
-# Empacotamento: 1) confere o .app; 2) ZIP (salva o app antes de tudo); 3) DMG via create-dmg
-# sem AppleScript/Finder (--skip-jenkins); 4) se falhar, DMG direto com hdiutil.
+# Empacotamento: 1) ZIP do app logo após o build, marcado NAO-HOMOLOGADO; 2) verificações (todas
+# rodam e são registradas em VERIFICACAO.txt); 3) DMG sem Finder (create-dmg --skip-jenkins,
+# fallback hdiutil); 4) só se tudo passar os arquivos recebem o nome final; senão saem com
+# NAO-HOMOLOGADO e o script termina com erro (o app nunca é descartado).
 package_app(){
-  set +e; cd "$SRC"; mkdir -p "$OUT"
+  set +e; mkdir -p "$OUT"; local PFX="08-REMOTE-macOS-ARM64" NH="-NAO-HOMOLOGADO" FAILS=() REP="$OUT/VERIFICACAO.txt"
   APP="$SRC/flutter/build/macos/Build/Products/Release/RustDesk.app"
-  [ -d "$APP" ] || { echo "ERRO: app não encontrado em $APP"; exit 1; }
-  echo "== verificação do app =="
-  BIN="$APP/Contents/MacOS/RustDesk"; archs=$(lipo -archs "$BIN" 2>/dev/null); echo "arquitetura: $archs"
-  [[ "$archs" == *arm64* ]] || { echo "ERRO: binário não é arm64"; exit 1; }
-  plutil -lint "$APP/Contents/Info.plist" >/dev/null || { echo "ERRO: Info.plist inválido"; exit 1; }
-  echo "bundle: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist") v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
-  grep -rlaq "08Remote" "$APP/Contents" && echo "identidade 08 REMOTE: ok" || { echo "ERRO: marca 08Remote ausente no app"; exit 1; }
-  [ -f "$APP/Contents/MacOS/service" ] && echo "serviço: ok" || echo "aviso: Contents/MacOS/service ausente"
-  du -sh "$APP" | awk '{print "tamanho do app: "$1}'
-  echo "== ZIP do app (artefato de segurança) =="
-  ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUT/08-REMOTE-macOS-ARM64.app.zip" || { echo "ERRO: falha no ZIP"; exit 1; }
+  [ -d "$APP" ] || { echo "ERRO: app não encontrado em $APP" | tee "$REP"; exit 1; }
+  echo "== ZIP imediato do app (diagnóstico) =="
+  ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUT/$PFX$NH.app.zip" && echo "  $PFX$NH.app.zip" || FAILS+=("zip")
+  chk(){ if eval "$2" >/dev/null 2>&1; then echo "  [ok] $1"; else echo "  [FALHA] $1"; FAILS+=("$1"); fi; }
+  { echo "== verificação do app =="
+    BIN="$APP/Contents/MacOS/RustDesk"; PL="$APP/Contents/Info.plist"
+    echo "  arquitetura: $(lipo -archs "$BIN" 2>&1)"
+    echo "  bundle: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PL" 2>&1) v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PL" 2>&1)"
+    echo "  tamanho: $(du -sh "$APP" | cut -f1)"
+    chk "binário arm64" '[[ "$(lipo -archs "$BIN")" == *arm64* ]]'
+    chk "Info.plist válido" 'plutil -lint "$PL"'
+    chk "versão $VERSION" '[ "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PL")" = "$VERSION" ]'
+    chk "ícone 08 REMOTE (AppIcon.icns idêntico ao da marca)" '[ "$(shasum -a 256 "$APP/Contents/Resources/AppIcon.icns" | cut -c1-64)" = "$ICNS_SHA" ]'
+    chk "CFBundleIconFile=AppIcon.icns" '[ "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" "$PL")" = "AppIcon.icns" ]'
+    chk "App.framework (Flutter) presente" '[ -e "$APP/Contents/Frameworks/App.framework" ]'
+    chk "serviço (Contents/MacOS/service)" '[ -f "$APP/Contents/MacOS/service" ]'
+  } 2>&1 | tee "$REP"
+  FAILS=(); while IFS= read -r l; do FAILS+=("$l"); done < <(grep -o '\[FALHA\] .*' "$REP" | sed 's/\[FALHA\] //'; [ -f "$OUT/$PFX$NH.app.zip" ] || echo zip)
   echo "== DMG =="
-  DMG="$OUT/08-REMOTE-macOS-ARM64.dmg"; STG="$W/dmg-staging"; rm -rf "$STG" "$DMG"; mkdir -p "$STG"
-  ditto "$APP" "$STG/RustDesk.app"
+  DMG="$OUT/$PFX$NH.dmg"; STG="$W/dmg-staging"; rm -rf "$STG" "$DMG"; mkdir -p "$STG"; ditto "$APP" "$STG/RustDesk.app"
   if create-dmg --skip-jenkins --volname "08 REMOTE" --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 "$DMG" "$STG/"; then
-    echo "DMG gerado com create-dmg (--skip-jenkins)"
+    echo "  DMG gerado com create-dmg (--skip-jenkins)"
   else
-    echo "create-dmg falhou; usando hdiutil (sem Finder)"; rm -f "$DMG"; ln -s /Applications "$STG/Applications"
-    hdiutil create -volname "08 REMOTE" -srcfolder "$STG" -fs HFS+ -format UDZO -ov "$DMG" || { echo "ERRO: hdiutil falhou (o ZIP do app está em $OUT)"; exit 1; }
+    echo "  create-dmg falhou; usando hdiutil (sem Finder)"; rm -f "$DMG"; ln -s /Applications "$STG/Applications"
+    hdiutil create -volname "08 REMOTE" -srcfolder "$STG" -fs HFS+ -format UDZO -ov "$DMG" || FAILS+=("DMG (hdiutil)")
   fi
-  hdiutil verify "$DMG" >/dev/null && echo "DMG íntegro." || { echo "ERRO: DMG inválido"; exit 1; }
-  MNT=$(mktemp -d); hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG" >/dev/null \
-    && { [[ "$(lipo -archs "$MNT/RustDesk.app/Contents/MacOS/RustDesk")" == *arm64* ]] && echo "conteúdo do DMG: RustDesk.app arm64 ok"; hdiutil detach "$MNT" -quiet; }
-  cd "$OUT"; shasum -a 256 08-REMOTE-macOS-ARM64.dmg 08-REMOTE-macOS-ARM64.app.zip | tee SHA256SUMS-macOS.txt
-  shasum -a 256 08-REMOTE-macOS-ARM64.dmg > 08-REMOTE-macOS-ARM64.dmg.sha256
-  echo "PRONTO: $DMG"; [ -z "${CI:-}" ] && open "$OUT"; true
+  if [ -f "$DMG" ]; then
+    hdiutil verify "$DMG" >/dev/null 2>&1 && echo "  [ok] DMG íntegro" || FAILS+=("DMG íntegro")
+    MNT=$(mktemp -d); if hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG" >/dev/null 2>&1; then
+      [[ "$(lipo -archs "$MNT/RustDesk.app/Contents/MacOS/RustDesk" 2>/dev/null)" == *arm64* ]] && echo "  [ok] conteúdo do DMG: RustDesk.app arm64" || FAILS+=("conteúdo do DMG")
+      hdiutil detach "$MNT" -quiet; else FAILS+=("montagem do DMG"); fi
+  fi
+  cd "$OUT"
+  if [ ${#FAILS[@]} -eq 0 ]; then
+    mv -f "$PFX$NH.app.zip" "$PFX.app.zip"; mv -f "$PFX$NH.dmg" "$PFX.dmg"
+    shasum -a 256 "$PFX.dmg" "$PFX.app.zip" | tee SHA256SUMS-macOS.txt; shasum -a 256 "$PFX.dmg" > "$PFX.dmg.sha256"
+    echo "HOMOLOGADO" >> "$REP"; echo "PRONTO: $OUT/$PFX.dmg"; [ -z "${CI:-}" ] && open "$OUT"; return 0
+  fi
+  shasum -a 256 "$PFX$NH".* 2>/dev/null | tee SHA256SUMS-macOS.txt
+  printf 'NAO HOMOLOGADO: %s\n' "${FAILS[@]}" | tee -a "$REP"; echo "Artefatos preservados com o sufixo $NH (somente diagnóstico)."; exit 1
 }
 
 # Nuvem: limite de 120 min por build. Sem cache do vcpkg, a 1ª execução só compila as dependências
@@ -162,7 +195,7 @@ package_app(){
 ci(){
   export MB_YES=1; install
   if [ -z "$(ls -A "$ARCHIVES" 2>/dev/null)" ]; then
-    paths; set -e; prepare_src; vcpkg_deps
+    paths; set -e; prepare_src; verify_source; vcpkg_deps
     echo "ETAPA 1/2 CONCLUÍDA: cache do vcpkg pronto. Inicie o build de novo para gerar o DMG."
     mkdir -p "$OUT"; echo "etapa 1/2: cache preparado, sem DMG" > "$OUT/ETAPA-1-CACHE.txt"
   else build; fi

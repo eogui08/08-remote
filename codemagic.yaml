@@ -21,8 +21,6 @@ workflows:
       - name: Build 08 REMOTE (etapa automática 1/2 ou 2/2)
         script: MB_SRC="$CM_BUILD_DIR" MB_OUT="$CM_BUILD_DIR/dist" bash 08remote/mac-build.sh ci
     artifacts:
-      - dist/08-REMOTE-macOS-ARM64.dmg
-      - dist/08-REMOTE-macOS-ARM64.dmg.sha256
-      - dist/08-REMOTE-macOS-ARM64.app.zip      # app preservado mesmo se o DMG falhar
-      - dist/SHA256SUMS-macOS.txt
-      - dist/ETAPA-1-CACHE.txt
+      # Tudo de dist/: DMG + ZIP + SHA-256 + VERIFICACAO.txt. Arquivos com -NAO-HOMOLOGADO
+      # são só para diagnóstico (alguma verificação falhou; ver VERIFICACAO.txt).
+      - dist/*
