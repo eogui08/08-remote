@@ -8,6 +8,11 @@ on:
         type: choice
         options: [all, windows, macos]
         default: all
+      mac-runner:
+        description: "runner macOS ARM64"
+        type: choice
+        options: [macos-15, macos-26]
+        default: macos-15
       upload-artifact:
         type: boolean
         default: true
@@ -653,7 +658,7 @@ jobs:
         job:
           - {
               target: aarch64-apple-darwin,
-              os: macos-26,
+              os: "${{ inputs.mac-runner }}",
               # extra-build-args: "--disable-flutter-texture-render", # disable this for mac, because we see a lot of users reporting flickering both on arm and x64, and we can not confirm if texture rendering has better performance if htere is no vram, https://github.com/rustdesk/rustdesk/issues/6296
               extra-build-args: "--screencapturekit",
               extra-cargo-features: ",screencapturekit",
@@ -946,7 +951,7 @@ jobs:
   package-08remote:
     name: Pacotes 08 REMOTE + SHA-256
     needs: [build-for-windows-flutter, build-for-macOS]
-    if: ${{ always() && inputs.upload-artifact && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    if: ${{ always() && inputs.upload-artifact && contains(needs.*.result, 'success') }}
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -964,7 +969,7 @@ jobs:
               gh release delete-asset "$TAG_NAME" "$src" -R "$GITHUB_REPOSITORY" -y
             fi
           done
-          ls 08-REMOTE-* >/dev/null 2>&1 || { echo "nenhum pacote gerado"; exit 1; }
+          ls 08-REMOTE-* >/dev/null 2>&1 || { echo "::notice::nenhum pacote novo nesta execução; release mantida"; exit 0; }
           gh release download "$TAG_NAME" -R "$GITHUB_REPOSITORY" -p SHA256SUMS.txt -O old.txt 2>/dev/null || touch old.txt
           sha256sum 08-REMOTE-* > new.txt
           { grep -v -F -f <(awk '{print $2}' new.txt) old.txt || true; cat new.txt; } | sort -k2 > SHA256SUMS.txt; rm old.txt new.txt
