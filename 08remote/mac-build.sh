@@ -6,6 +6,8 @@
 #   bash mac-build.sh            # diagnóstico (padrão): só lê, não instala nem altera nada
 #   bash mac-build.sh install    # instala o que falta, perguntando antes de cada item
 #   bash mac-build.sh build      # compila e gera 08-REMOTE-macOS-ARM64.dmg + .sha256
+#   bash mac-build.sh ci         # nuvem (Codemagic): sem perguntas; 1ª execução só prepara o cache do vcpkg
+#   Variáveis: MB_YES=1 (responde sim), MB_SRC=<clone já existente, não é resetado>, MB_OUT=<pasta de saída>
 #
 # Tudo fica em ~/08remote-build (código, Flutter, vcpkg, caches). Nada usa sudo, nada mexe no
 # Gatekeeper/SIP, nada é enviado para fora. O DMG sai SEM assinatura Apple (ver instruções).
@@ -23,14 +25,14 @@ VCPKG_COMMIT="9e593bb18ea69cc5095e012465dcd675a822ed0d"
 MIN_MACOS="12.3"
 NEED_GB=35
 
-W="$HOME/08remote-build"; SRC="$W/src"; FLUTTER_DIR="$W/flutter"; VCPKG_DIR="$W/vcpkg"
-OUT="$W/out"; LOG="$W/build.log"
+W="$HOME/08remote-build"; SRC="${MB_SRC:-$W/src}"; FLUTTER_DIR="$W/flutter"; VCPKG_DIR="$W/vcpkg"
+OUT="${MB_OUT:-$W/out}"; LOG="$W/build.log"; ARCHIVES="$HOME/.cache/vcpkg/archives"
 BREW_PKGS=(llvm create-dmg pkg-config nasm gnu-sed cocoapods)
 
 ok(){ printf '  \033[32m[ok]\033[0m %s\n' "$*"; }
 no(){ printf '  \033[31m[falta]\033[0m %s\n' "$*"; MISSING=$((MISSING+1)); }
 wa(){ printf '  \033[33m[aviso]\033[0m %s\n' "$*"; }
-ask(){ read -r -p "  → $1 [s/N] " r </dev/tty; [[ "$r" =~ ^[sSyY]$ ]]; }
+ask(){ [ "${MB_YES:-}" = 1 ] && { echo "  → $1 sim (MB_YES)"; return 0; }; read -r -p "  → $1 [s/N] " r </dev/tty; [[ "$r" =~ ^[sSyY]$ ]]; }
 brew_env(){ [ -x /opt/homebrew/bin/brew ] && eval "$(/opt/homebrew/bin/brew shellenv)"; }
 paths(){ brew_env; export PATH="$FLUTTER_DIR/bin:$HOME/.cargo/bin:$PATH"
   command -v brew >/dev/null && export PATH="$(brew --prefix gnu-sed 2>/dev/null)/libexec/gnubin:$PATH"; }
@@ -86,13 +88,19 @@ install(){
   echo; diagnose
 }
 
-build(){
-  diagnose | tail -1 | grep -q PRONTO || { diagnose; echo "Resolva os itens acima antes do build."; exit 1; }
-  paths; mkdir -p "$OUT"; exec > >(tee "$LOG") 2>&1; set -e
-  echo "== build 08 REMOTE macOS ARM64 — log em $LOG =="
-  if [ -d "$SRC/.git" ]; then git -C "$SRC" fetch -q origin "$BRANCH"; git -C "$SRC" reset -q --hard "origin/$BRANCH"; git -C "$SRC" clean -qfdx -e target -e flutter/build -e flutter/.dart_tool
+prepare_src(){
+  if [ -n "${MB_SRC:-}" ]; then echo "usando clone existente: $SRC"
+  elif [ -d "$SRC/.git" ]; then git -C "$SRC" fetch -q origin "$BRANCH"; git -C "$SRC" reset -q --hard "origin/$BRANCH"; git -C "$SRC" clean -qfdx -e target -e flutter/build -e flutter/.dart_tool
   else git clone -b "$BRANCH" --recurse-submodules "$REPO" "$SRC"; fi
   git -C "$SRC" submodule update --init --recursive -q; cd "$SRC"; echo "commit: $(git log -1 --format='%h %s')"
+}
+vcpkg_deps(){ export VCPKG_ROOT="$VCPKG_DIR"; "$VCPKG_ROOT/vcpkg" install --x-install-root="$VCPKG_ROOT/installed"; }
+
+build(){
+  diagnose | tail -1 | grep -q PRONTO || { diagnose; echo "Resolva os itens acima antes do build."; exit 1; }
+  paths; mkdir -p "$OUT" "$W"; exec > >(tee "$LOG") 2>&1; set -e
+  echo "== build 08 REMOTE macOS ARM64 — log em $LOG =="
+  prepare_src
   # Flutter (cópia privada): mesmos ajustes do CI
   flutter config --no-analytics >/dev/null; flutter config --no-enable-swift-package-manager
   sed -i -e 's/^\(\s*\)_setFramesEnabledState(false);/\1\/\/_setFramesEnabledState(false);/' "$FLUTTER_DIR/packages/flutter/lib/src/scheduler/binding.dart"
@@ -104,7 +112,7 @@ build(){
   RUSTUP_TOOLCHAIN=$RUST_BRIDGE flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
   cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
   # dependências nativas (cache binário padrão em ~/.cache/vcpkg é reutilizado)
-  export VCPKG_ROOT="$VCPKG_DIR"; "$VCPKG_ROOT/vcpkg" install --x-install-root="$VCPKG_ROOT/installed"
+  vcpkg_deps
   # alvo mínimo macOS (idêntico ao CI)
   sed -i -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS}/" build.py
   sed -i -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS}'/" flutter/macos/Podfile
@@ -118,8 +126,19 @@ build(){
   mv -f "rustdesk-${VERSION}-aarch64.dmg" "$OUT/08-REMOTE-macOS-ARM64.dmg"
   cd "$OUT"; shasum -a 256 08-REMOTE-macOS-ARM64.dmg | tee 08-REMOTE-macOS-ARM64.dmg.sha256
   hdiutil verify 08-REMOTE-macOS-ARM64.dmg >/dev/null && echo "DMG íntegro."
-  echo "PRONTO: $OUT/08-REMOTE-macOS-ARM64.dmg"; open "$OUT"
+  echo "PRONTO: $OUT/08-REMOTE-macOS-ARM64.dmg"; [ -z "${CI:-}" ] && open "$OUT" || true
 }
 
-case "${1:-diagnose}" in diagnose) diagnose;; install) install;; build) build;;
-  *) echo "uso: $0 [diagnose|install|build]"; exit 2;; esac
+# Nuvem: limite de 120 min por build. Sem cache do vcpkg, a 1ª execução só compila as dependências
+# nativas (o cache é salvo ao terminar com sucesso); a 2ª reaproveita e gera o DMG.
+ci(){
+  export MB_YES=1; install
+  if [ -z "$(ls -A "$ARCHIVES" 2>/dev/null)" ]; then
+    paths; set -e; prepare_src; vcpkg_deps
+    echo "ETAPA 1/2 CONCLUÍDA: cache do vcpkg pronto. Inicie o build de novo para gerar o DMG."
+    mkdir -p "$OUT"; echo "etapa 1/2: cache preparado, sem DMG" > "$OUT/ETAPA-1-CACHE.txt"
+  else build; fi
+}
+
+case "${1:-diagnose}" in diagnose) diagnose;; install) install;; build) build;; ci) ci;;
+  *) echo "uso: $0 [diagnose|install|build|ci]"; exit 2;; esac
