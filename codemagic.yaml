@@ -23,4 +23,6 @@ workflows:
     artifacts:
       - dist/08-REMOTE-macOS-ARM64.dmg
       - dist/08-REMOTE-macOS-ARM64.dmg.sha256
+      - dist/08-REMOTE-macOS-ARM64.app.zip      # app preservado mesmo se o DMG falhar
+      - dist/SHA256SUMS-macOS.txt
       - dist/ETAPA-1-CACHE.txt

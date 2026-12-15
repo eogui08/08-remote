@@ -6,6 +6,7 @@
 #   bash mac-build.sh            # diagnóstico (padrão): só lê, não instala nem altera nada
 #   bash mac-build.sh install    # instala o que falta, perguntando antes de cada item
 #   bash mac-build.sh build      # compila e gera 08-REMOTE-macOS-ARM64.dmg + .sha256
+#   bash mac-build.sh package    # só empacota um app já compilado (sem recompilar)
 #   bash mac-build.sh ci         # nuvem (Codemagic): sem perguntas; 1ª execução só prepara o cache do vcpkg
 #   Variáveis: MB_YES=1 (responde sim), MB_SRC=<clone já existente, não é resetado>, MB_OUT=<pasta de saída>
 #
@@ -120,13 +121,40 @@ build(){
   sed -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS};/" flutter/macos/Runner.xcodeproj/project.pbxproj
   export MACOSX_DEPLOYMENT_TARGET=$MIN_MACOS RUSTUP_TOOLCHAIN=$RUST_BUILD
   python3 ./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit
-  # DMG sem assinatura (mesmo comando do CI)
-  rm -f "rustdesk-${VERSION}-aarch64.dmg"
-  create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 "rustdesk-${VERSION}-aarch64.dmg" ./flutter/build/macos/
-  mv -f "rustdesk-${VERSION}-aarch64.dmg" "$OUT/08-REMOTE-macOS-ARM64.dmg"
-  cd "$OUT"; shasum -a 256 08-REMOTE-macOS-ARM64.dmg | tee 08-REMOTE-macOS-ARM64.dmg.sha256
-  hdiutil verify 08-REMOTE-macOS-ARM64.dmg >/dev/null && echo "DMG íntegro."
-  echo "PRONTO: $OUT/08-REMOTE-macOS-ARM64.dmg"; [ -z "${CI:-}" ] && open "$OUT" || true
+  package_app
+}
+
+# Empacotamento: 1) confere o .app; 2) ZIP (salva o app antes de tudo); 3) DMG via create-dmg
+# sem AppleScript/Finder (--skip-jenkins); 4) se falhar, DMG direto com hdiutil.
+package_app(){
+  set +e; cd "$SRC"; mkdir -p "$OUT"
+  APP="$SRC/flutter/build/macos/Build/Products/Release/RustDesk.app"
+  [ -d "$APP" ] || { echo "ERRO: app não encontrado em $APP"; exit 1; }
+  echo "== verificação do app =="
+  BIN="$APP/Contents/MacOS/RustDesk"; archs=$(lipo -archs "$BIN" 2>/dev/null); echo "arquitetura: $archs"
+  [[ "$archs" == *arm64* ]] || { echo "ERRO: binário não é arm64"; exit 1; }
+  plutil -lint "$APP/Contents/Info.plist" >/dev/null || { echo "ERRO: Info.plist inválido"; exit 1; }
+  echo "bundle: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist") v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+  grep -rlaq "08Remote" "$APP/Contents" && echo "identidade 08 REMOTE: ok" || { echo "ERRO: marca 08Remote ausente no app"; exit 1; }
+  [ -f "$APP/Contents/MacOS/service" ] && echo "serviço: ok" || echo "aviso: Contents/MacOS/service ausente"
+  du -sh "$APP" | awk '{print "tamanho do app: "$1}'
+  echo "== ZIP do app (artefato de segurança) =="
+  ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUT/08-REMOTE-macOS-ARM64.app.zip" || { echo "ERRO: falha no ZIP"; exit 1; }
+  echo "== DMG =="
+  DMG="$OUT/08-REMOTE-macOS-ARM64.dmg"; STG="$W/dmg-staging"; rm -rf "$STG" "$DMG"; mkdir -p "$STG"
+  ditto "$APP" "$STG/RustDesk.app"
+  if create-dmg --skip-jenkins --volname "08 REMOTE" --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 "$DMG" "$STG/"; then
+    echo "DMG gerado com create-dmg (--skip-jenkins)"
+  else
+    echo "create-dmg falhou; usando hdiutil (sem Finder)"; rm -f "$DMG"; ln -s /Applications "$STG/Applications"
+    hdiutil create -volname "08 REMOTE" -srcfolder "$STG" -fs HFS+ -format UDZO -ov "$DMG" || { echo "ERRO: hdiutil falhou (o ZIP do app está em $OUT)"; exit 1; }
+  fi
+  hdiutil verify "$DMG" >/dev/null && echo "DMG íntegro." || { echo "ERRO: DMG inválido"; exit 1; }
+  MNT=$(mktemp -d); hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG" >/dev/null \
+    && { [[ "$(lipo -archs "$MNT/RustDesk.app/Contents/MacOS/RustDesk")" == *arm64* ]] && echo "conteúdo do DMG: RustDesk.app arm64 ok"; hdiutil detach "$MNT" -quiet; }
+  cd "$OUT"; shasum -a 256 08-REMOTE-macOS-ARM64.dmg 08-REMOTE-macOS-ARM64.app.zip | tee SHA256SUMS-macOS.txt
+  shasum -a 256 08-REMOTE-macOS-ARM64.dmg > 08-REMOTE-macOS-ARM64.dmg.sha256
+  echo "PRONTO: $DMG"; [ -z "${CI:-}" ] && open "$OUT"; true
 }
 
 # Nuvem: limite de 120 min por build. Sem cache do vcpkg, a 1ª execução só compila as dependências
@@ -140,5 +168,5 @@ ci(){
   else build; fi
 }
 
-case "${1:-diagnose}" in diagnose) diagnose;; install) install;; build) build;; ci) ci;;
-  *) echo "uso: $0 [diagnose|install|build|ci]"; exit 2;; esac
+case "${1:-diagnose}" in diagnose) diagnose;; install) install;; build) build;; ci) ci;; package) paths; package_app;;
+  *) echo "uso: $0 [diagnose|install|build|ci|package]"; exit 2;; esac
