@@ -1,0 +1,107 @@
+name: 08 REMOTE — Flutter Preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: "3.24.5"
+  VERSION: "1.5.5"
+
+jobs:
+  flutter-preflight:
+    name: Flutter preflight (windows-2022, x64)
+    runs-on: windows-2022
+    strategy:
+      matrix:
+        job:
+          - { arch: x86_64 }
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+
+      - name: Cache do zip oficial do Flutter (08 REMOTE)
+        if: ${{ matrix.job.arch == 'x86_64' }}
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/flutter-zip
+          key: flutter-zip-b8a7485acd3c6fb23a76b7ac09f89e8d93d62fbff7147c6f5f8c5686d949eeac
+
+      - name: Instalar Flutter oficial (08 REMOTE)
+        if: ${{ matrix.job.arch == 'x86_64' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:FLUTTER_VERSION -ne '3.24.5') { throw "FLUTTER_VERSION=$env:FLUTTER_VERSION: atualize URL e SHA-256 em make_workflow.py" }
+          $dir = Join-Path $env:RUNNER_TEMP 'flutter-zip'; New-Item -ItemType Directory -Force $dir | Out-Null
+          $zip = Join-Path $dir 'flutter.zip'; $sha = 'b8a7485acd3c6fb23a76b7ac09f89e8d93d62fbff7147c6f5f8c5686d949eeac'
+          if ((Test-Path $zip) -and ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sha)) {
+            Write-Host 'Cache do zip corrompido/incompleto: descartando'; Remove-Item -Force $zip }
+          if (-not (Test-Path $zip)) {
+            Invoke-WebRequest -Uri 'https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.24.5-stable.zip' -OutFile $zip }
+          $got = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($got -ne $sha) { Remove-Item -Force $zip; throw "SHA-256 do Flutter não confere: $got" }
+          Write-Host "SHA-256 OK: $got"
+          $root = 'C:\flutter-08'
+          if (Test-Path $root) { Remove-Item -Recurse -Force $root }
+          $x = Join-Path $env:RUNNER_TEMP 'flutter-x'; if (Test-Path $x) { Remove-Item -Recurse -Force $x }; New-Item -ItemType Directory $x | Out-Null
+          tar -xf $zip -C $x
+          if ($LASTEXITCODE -ne 0) { throw "falha ao extrair o zip" }
+          Move-Item (Join-Path $x 'flutter') $root
+          if (-not (Test-Path "$root\bin\flutter.bat")) { Get-ChildItem $root | Select-Object -ExpandProperty Name; throw "bin\flutter.bat ausente" }
+          git config --global --add safe.directory '*'
+          "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "FLUTTER_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & "$root\bin\flutter.bat" --version; if ($LASTEXITCODE -ne 0) { throw "flutter --version falhou" }
+          & "$root\bin\dart.bat" --version; if ($LASTEXITCODE -ne 0) { throw "dart --version falhou" }
+
+      - name: Validar Flutter no PATH (08 REMOTE)
+        if: ${{ matrix.job.arch == 'x86_64' }}
+        shell: pwsh
+        run: |
+          $f = (Get-Command flutter -ErrorAction Stop).Source; Write-Host "flutter: $f  FLUTTER_ROOT=$env:FLUTTER_ROOT"
+          if (-not $f.StartsWith($env:FLUTTER_ROOT)) { throw "flutter do PATH não é o SDK instalado" }
+          $v = (flutter --version | Out-String); Write-Host $v
+          if ($v -notmatch 'Flutter 3\.24\.5') { throw "versão inesperada" }
+          if ($v -notmatch 'Dart 3\.5\.4') { throw "Dart inesperado" }
+          flutter doctor -v; if ($LASTEXITCODE -ne 0) { Write-Host "doctor com avisos (não bloqueante)" }
+
+      - name: Replace engine with rustdesk custom flutter engine
+        if: ${{ matrix.job.arch == 'x86_64' }}
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          # The `main` release is re-uploaded in place: a new engine needs its hash here.
+          if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          $flutterRoot = $env:FLUTTER_ROOT
+          if (-not $flutterRoot -or -not (Test-Path "$flutterRoot\bin\flutter.bat")) { throw "FLUTTER_ROOT inválido: '$flutterRoot'" }
+          $dst = Join-Path $flutterRoot 'bin/cache/artifacts/engine/windows-x64-release'
+          Write-Host "Flutter root: $flutterRoot"; Write-Host "Destino: $dst"
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          Copy-Item -Path windows-x64-release/* -Destination $dst -Recurse -Force
+          Get-ChildItem $dst | Select-Object -First 10 -ExpandProperty Name | Write-Host
+
+      - name: Patch flutter
+        # x64 stays on Flutter 3.24.5, which needs the dropdown filter patch.
+        # arm64 is on Flutter 3.44 (patched separately below) and does not use this patch.
+        if: ${{ matrix.job.arch == 'x86_64' }}
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          if [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]]; then
+            git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          fi
+
+      - name: Conferir motor substituído
+        shell: pwsh
+        run: |
+          $d = Join-Path $env:FLUTTER_ROOT 'bin/cache/artifacts/engine/windows-x64-release'
+          if (-not (Test-Path (Join-Path $d 'flutter_windows.dll'))) { Get-ChildItem $d; throw 'flutter_windows.dll ausente' }
+          $a = (Get-FileHash 'windows-x64-release/flutter_windows.dll').Hash; $b = (Get-FileHash (Join-Path $d 'flutter_windows.dll')).Hash
+          Write-Host "zip=$a sdk=$b"; if ($a -ne $b) { throw 'o motor do SDK não é o do RustDesk' }
+          flutter --version

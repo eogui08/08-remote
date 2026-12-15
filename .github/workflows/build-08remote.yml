@@ -197,8 +197,55 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
+      - name: Cache do zip oficial do Flutter (08 REMOTE)
+        if: ${{ matrix.job.arch == 'x86_64' }}
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/flutter-zip
+          key: flutter-zip-b8a7485acd3c6fb23a76b7ac09f89e8d93d62fbff7147c6f5f8c5686d949eeac
+
+      - name: Instalar Flutter oficial (08 REMOTE)
+        if: ${{ matrix.job.arch == 'x86_64' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:FLUTTER_VERSION -ne '3.24.5') { throw "FLUTTER_VERSION=$env:FLUTTER_VERSION: atualize URL e SHA-256 em make_workflow.py" }
+          $dir = Join-Path $env:RUNNER_TEMP 'flutter-zip'; New-Item -ItemType Directory -Force $dir | Out-Null
+          $zip = Join-Path $dir 'flutter.zip'; $sha = 'b8a7485acd3c6fb23a76b7ac09f89e8d93d62fbff7147c6f5f8c5686d949eeac'
+          if ((Test-Path $zip) -and ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sha)) {
+            Write-Host 'Cache do zip corrompido/incompleto: descartando'; Remove-Item -Force $zip }
+          if (-not (Test-Path $zip)) {
+            Invoke-WebRequest -Uri 'https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.24.5-stable.zip' -OutFile $zip }
+          $got = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($got -ne $sha) { Remove-Item -Force $zip; throw "SHA-256 do Flutter não confere: $got" }
+          Write-Host "SHA-256 OK: $got"
+          $root = 'C:\flutter-08'
+          if (Test-Path $root) { Remove-Item -Recurse -Force $root }
+          $x = Join-Path $env:RUNNER_TEMP 'flutter-x'; if (Test-Path $x) { Remove-Item -Recurse -Force $x }; New-Item -ItemType Directory $x | Out-Null
+          tar -xf $zip -C $x
+          if ($LASTEXITCODE -ne 0) { throw "falha ao extrair o zip" }
+          Move-Item (Join-Path $x 'flutter') $root
+          if (-not (Test-Path "$root\bin\flutter.bat")) { Get-ChildItem $root | Select-Object -ExpandProperty Name; throw "bin\flutter.bat ausente" }
+          git config --global --add safe.directory '*'
+          "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "FLUTTER_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & "$root\bin\flutter.bat" --version; if ($LASTEXITCODE -ne 0) { throw "flutter --version falhou" }
+          & "$root\bin\dart.bat" --version; if ($LASTEXITCODE -ne 0) { throw "dart --version falhou" }
+
+      - name: Validar Flutter no PATH (08 REMOTE)
+        if: ${{ matrix.job.arch == 'x86_64' }}
+        shell: pwsh
+        run: |
+          $f = (Get-Command flutter -ErrorAction Stop).Source; Write-Host "flutter: $f  FLUTTER_ROOT=$env:FLUTTER_ROOT"
+          if (-not $f.StartsWith($env:FLUTTER_ROOT)) { throw "flutter do PATH não é o SDK instalado" }
+          $v = (flutter --version | Out-String); Write-Host $v
+          if ($v -notmatch 'Flutter 3\.24\.5') { throw "versão inesperada" }
+          if ($v -notmatch 'Dart 3\.5\.4') { throw "Dart inesperado" }
+          flutter doctor -v; if ($LASTEXITCODE -ne 0) { Write-Host "doctor com avisos (não bloqueante)" }
+
       - name: Install flutter
         id: flutter
+        if: ${{ matrix.job.arch == 'aarch64' }}
         # arm64 builds with FLUTTER_WINDOWS_ARM_VERSION (>=3.44); x64 stays on FLUTTER_VERSION.
         # subosito only ships an x64 Windows SDK (Flutter's release manifest lists x64 only),
         # so it installs x64 on both arches. The arm64 runner re-bootstraps Dart to arm64 in
@@ -208,26 +255,6 @@ jobs:
           channel: "stable"
           flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}
           architecture: x64
-
-      - name: Validar Flutter (08 REMOTE)
-        shell: pwsh
-        run: |
-          $root = "${{ steps.flutter.outputs['CACHE-PATH'] }}"
-          if (-not $root -or -not (Test-Path "$root\bin\flutter.bat")) {
-            $bat = Get-ChildItem "$env:RUNNER_TOOL_CACHE\flutter" -Recurse -Filter flutter.bat -ErrorAction SilentlyContinue |
-                   Where-Object { $_.Directory.Name -eq 'bin' } | Select-Object -First 1
-            if ($bat) { $root = Split-Path $bat.Directory.FullName }
-          }
-          Write-Host "CACHE-PATH='${{ steps.flutter.outputs['CACHE-PATH'] }}'  resolvido='$root'"
-          if (-not $root -or -not (Test-Path "$root\bin\flutter.bat")) {
-            Write-Host "RUNNER_TOOL_CACHE=$env:RUNNER_TOOL_CACHE"
-            Get-ChildItem "$env:RUNNER_TOOL_CACHE" -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
-            throw "flutter.bat não encontrado depois do Install flutter"
-          }
-          "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "FLUTTER_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          & "$root\bin\flutter.bat" --version
-          if ($LASTEXITCODE -ne 0) { throw "flutter --version falhou" }
 
       - name: Force arm64 Dart SDK + engine
         # The x64 SDK subosito installs bundles an x64 Dart with a matching engine-dart-sdk.stamp,
@@ -273,8 +300,8 @@ jobs:
           # The `main` release is re-uploaded in place: a new engine needs its hash here.
           if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
           Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
-          $flutterRoot = "${{ steps.flutter.outputs['CACHE-PATH'] }}"
-          if (-not $flutterRoot) { $flutterRoot = Split-Path (Split-Path (Get-Command flutter).Source) }
+          $flutterRoot = $env:FLUTTER_ROOT
+          if (-not $flutterRoot -or -not (Test-Path "$flutterRoot\bin\flutter.bat")) { throw "FLUTTER_ROOT inválido: '$flutterRoot'" }
           $dst = Join-Path $flutterRoot 'bin/cache/artifacts/engine/windows-x64-release'
           Write-Host "Flutter root: $flutterRoot"; Write-Host "Destino: $dst"
           New-Item -ItemType Directory -Force -Path $dst | Out-Null
