@@ -246,7 +246,13 @@ jobs:
           # The `main` release is re-uploaded in place: a new engine needs its hash here.
           if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
           Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
-          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+          $flutterRoot = "${{ steps.flutter.outputs['CACHE-PATH'] }}"
+          if (-not $flutterRoot) { $flutterRoot = Split-Path (Split-Path (Get-Command flutter).Source) }
+          $dst = Join-Path $flutterRoot 'bin/cache/artifacts/engine/windows-x64-release'
+          Write-Host "Flutter root: $flutterRoot"; Write-Host "Destino: $dst"
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          Copy-Item -Path windows-x64-release/* -Destination $dst -Recurse -Force
+          Get-ChildItem $dst | Select-Object -First 10 -ExpandProperty Name | Write-Host
 
       - name: Patch flutter
         # x64 stays on Flutter 3.24.5, which needs the dropdown filter patch.
