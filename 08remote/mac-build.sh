@@ -149,6 +149,17 @@ package_app(){
   set +e; mkdir -p "$OUT"; local PFX="08-REMOTE-macOS-ARM64" NH="-NAO-HOMOLOGADO" FAILS=() REP="$OUT/VERIFICACAO.txt"
   APP="$SRC/flutter/build/macos/Build/Products/Release/RustDesk.app"
   [ -d "$APP" ] || { echo "ERRO: app não encontrado em $APP" | tee "$REP"; exit 1; }
+  # Assinatura EXPERIMENTAL (ad-hoc, sem custo): o build.py copia o "service" para dentro do .app
+  # depois do Xcode assinar, o que invalida o selo do bundle (no Apple Silicon o macOS então
+  # recusa o app como "danificado"). Reassinar ad-hoc refaz o selo. NÃO é a assinatura definitiva:
+  # sem Developer ID + notarização o Gatekeeper ainda pede "Abrir Mesmo Assim" na 1ª execução.
+  # Definitiva (futura, exige conta Apple Developer): codesign com Developer ID + hardened runtime
+  # + notarytool/staple, como no job oficial (sign-macos-app.sh). Desligar: MB_ADHOC_SIGN=0.
+  if [ "${MB_ADHOC_SIGN:-1}" = 1 ]; then
+    echo "== assinatura experimental (ad-hoc) =="
+    codesign --force --deep --sign - "$APP" && codesign --verify --deep --strict "$APP" \
+      && echo "  assinatura: EXPERIMENTAL ad-hoc (não notarizada)" || echo "  [aviso] assinatura ad-hoc falhou"
+  fi
   echo "== ZIP imediato do app (diagnóstico) =="
   ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUT/$PFX$NH.app.zip" && echo "  $PFX$NH.app.zip" || FAILS+=("zip")
   chk(){ if eval "$2" >/dev/null 2>&1; then echo "  [ok] $1"; else echo "  [FALHA] $1"; FAILS+=("$1"); fi; }
